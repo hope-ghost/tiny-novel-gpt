@@ -1,9 +1,10 @@
-"""Decoder-only GPT。现代小模型架构：RoPE 位置编码 + RMSNorm + SwiGLU + GQA。
+"""Decoder-only GPT。支持 GQA 和门控因果短卷积交替堆叠。
 代码尽量精简并加中文注释，方便学习和修改。"""
 import math
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+from config import has_hybrid_layout
 
 
 class RMSNorm(nn.Module):
@@ -55,6 +56,7 @@ class CausalSelfAttention(nn.Module):
         self.n_head = cfg.n_head
         self.n_kv_head = cfg.n_kv_head
         self.head_dim = cfg.n_embd // cfg.n_head
+        self.qk_norm = getattr(cfg, "qk_norm", False)
         assert self.head_dim % 2 == 0, "RoPE 需要 head_dim 为偶数"
         # Q 投影到全部头；K、V 只投影到较少的 KV 头（GQA 的关键）
         self.q_proj = nn.Linear(cfg.n_embd, self.n_head * self.head_dim, bias=cfg.bias)
@@ -73,6 +75,9 @@ class CausalSelfAttention(nn.Module):
         v = self.v_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
         # 施加旋转位置编码（对 q、k 生效）
         q, k = apply_rope(q, k, cos, sin)
+        if self.qk_norm:
+            q = F.rms_norm(q.float(), (self.head_dim,), eps=1e-5).to(q.dtype)
+            k = F.rms_norm(k.float(), (self.head_dim,), eps=1e-5).to(k.dtype)
         # GQA：把少数 KV 头复制到与 Q 头数一致，再走标准注意力
         if self.n_kv_head != self.n_head:
             rep = self.n_head // self.n_kv_head
@@ -86,6 +91,28 @@ class CausalSelfAttention(nn.Module):
         )
         y = y.transpose(1, 2).contiguous().view(B, T, C)  # 合并多头
         return self.resid_dropout(self.c_proj(y))
+
+
+class GatedShortConv(nn.Module):
+    """门控逐通道因果卷积。用较窄的内部维度匹配 GQA 的投影参数量。"""
+
+    def __init__(self, cfg):
+        super().__init__()
+        kv_dim = cfg.n_kv_head * (cfg.n_embd // cfg.n_head)
+        # 四个窄投影与原有 Q、K、V、输出投影的总宽度一致。
+        channels = (cfg.n_embd + kv_dim) // 2
+        self.in_proj = nn.Linear(cfg.n_embd, 3 * channels, bias=cfg.bias)
+        self.conv = nn.Conv1d(channels, channels, kernel_size=3, groups=channels,
+                              padding=2, bias=cfg.bias)
+        self.c_proj = nn.Linear(channels, cfg.n_embd, bias=cfg.bias)
+        self.resid_dropout = nn.Dropout(cfg.dropout)
+
+    def forward(self, x, _cos, _sin):
+        input_gate, output_gate, value = self.in_proj(x).chunk(3, dim=-1)
+        gated = (2 * input_gate.sigmoid() * value).transpose(1, 2)
+        # 卷积两端各补两个位置，裁掉尾部两个输出，当前位置只读自己和此前两个 token。
+        local = self.conv(gated)[..., :x.size(1)].transpose(1, 2)
+        return self.resid_dropout(self.c_proj(2 * output_gate.sigmoid() * local))
 
 
 class MLP(nn.Module):
@@ -107,17 +134,18 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    """一个 Transformer 层：注意力 + 前馈，都用 pre-norm(RMSNorm) 残差连接。"""
+    """序列混合与前馈网络，均使用 pre-norm RMSNorm 和残差连接。"""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, use_conv=False):
         super().__init__()
         self.ln_1 = RMSNorm(cfg.n_embd)
-        self.attn = CausalSelfAttention(cfg)
+        # 保留现有注意力模块的存档键名。
+        self.attn = GatedShortConv(cfg) if use_conv else CausalSelfAttention(cfg)
         self.ln_2 = RMSNorm(cfg.n_embd)
         self.mlp = MLP(cfg)
 
     def forward(self, x, cos, sin):
-        x = x + self.attn(self.ln_1(x), cos, sin)  # 残差：注意力
+        x = x + self.attn(self.ln_1(x), cos, sin)
         x = x + self.mlp(self.ln_2(x))             # 残差：前馈
         return x
 
@@ -126,10 +154,13 @@ class GPT(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        if not has_hybrid_layout(cfg):
+            raise ValueError("模型需要门控短卷积与全局 GQA 的混合结构，请重新训练旧模型。")
+        conv_layers = cfg.conv_layers
         self.transformer = nn.ModuleDict(dict(
             wte=nn.Embedding(cfg.vocab_size, cfg.n_embd),   # token 嵌入（位置信息由 RoPE 提供）
             drop=nn.Dropout(cfg.dropout),
-            h=nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)]),
+            h=nn.ModuleList([Block(cfg, use_conv=i in conv_layers) for i in range(cfg.n_layer)]),
             ln_f=RMSNorm(cfg.n_embd),
         ))
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)

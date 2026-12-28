@@ -28,6 +28,12 @@ button:disabled{opacity:.4;cursor:not-allowed}
 .stat{background:#0f1117;border-radius:8px;padding:12px;text-align:center}
 .stat .val{font-size:1.35rem;font-weight:700}
 .stat .lbl{font-size:.72rem;color:#64748b;margin-top:3px}
+.saved-model{border-top:1px solid #2d3050;margin-top:16px;padding-top:14px}
+.saved-model h3{font-size:.85rem;color:#e2e8f0;margin-bottom:6px}
+.saved-model dl:not([hidden]){display:flex;flex-wrap:wrap;gap:10px 24px;margin:0 0 4px}
+.saved-model dt{font-size:.75rem;color:#94a3b8}
+.saved-model dd{margin:3px 0 0;font-size:.95rem;font-weight:600;font-variant-numeric:tabular-nums}
+.saved-model code{overflow-wrap:anywhere}
 textarea{width:100%;margin-top:6px;background:#0f1117;border:1px solid #2d3050;color:#e2e8f0;
        border-radius:8px;padding:10px;font-size:.85rem;resize:vertical;min-height:60px}
 #gen-out{white-space:pre-wrap;line-height:1.8;font-size:.88rem;color:#c7d2fe;background:#0f1117;
@@ -71,6 +77,7 @@ textarea{width:100%;margin-top:6px;background:#0f1117;border:1px solid #2d3050;c
       <select id="proj-preset" onchange="setPreset(this.value)">
         <option value="micro">micro (~7M, 适合数据&lt;5MB)</option>
         <option value="tiny">tiny (~16M, 适合 5-30MB)</option>
+        <option value="tiny-deep">tiny-deep (~16M, 8 层 / 8K 词表，实验)</option>
         <option value="small">small (~33M, 适合 30-150MB)</option>
         <option value="medium">medium (~70M, 适合&gt;150MB)</option>
       </select>
@@ -89,9 +96,19 @@ textarea{width:100%;margin-top:6px;background:#0f1117;border:1px solid #2d3050;c
     <div class="stat-grid">
       <div class="stat"><div class="val" id="s-iter">—</div><div class="lbl">当前步数</div></div>
       <div class="stat"><div class="val" id="s-tloss">—</div><div class="lbl">训练 Loss</div></div>
-      <div class="stat"><div class="val" id="s-vloss">—</div><div class="lbl">验证 Loss</div></div>
+      <div class="stat"><div class="val" id="s-vloss">—</div><div class="lbl">最近验证 Loss</div></div>
       <div class="stat"><div class="val" id="s-speed">—</div><div class="lbl">ms / iter</div></div>
     </div>
+    <section class="saved-model" aria-labelledby="saved-model-title">
+      <h3 id="saved-model-title">已保存的模型</h3>
+      <dl id="saved-model-stats" hidden>
+        <div><dt>模型</dt><dd id="ckpt-model">—</dd></div>
+        <div><dt>保存步数</dt><dd id="ckpt-iter">—</dd></div>
+        <div><dt>保存时验证 Loss</dt><dd id="ckpt-loss">—</dd></div>
+      </dl>
+      <p class="muted" id="saved-model-status">请先选择项目</p>
+      <code class="muted" id="ckpt-path" hidden></code>
+    </section>
   </div>
   <div class="card"><h2>训练 Loss 曲线</h2><canvas id="c-train"></canvas></div>
   <div class="card"><h2>验证 Loss 曲线</h2><canvas id="c-val"></canvas></div>
@@ -120,6 +137,28 @@ textarea{width:100%;margin-top:6px;background:#0f1117;border:1px solid #2d3050;c
 </main>
 <script>
 let currentProject = null;
+
+function renderCheckpoint(checkpoint){
+  const stats = document.getElementById('saved-model-stats');
+  const status = document.getElementById('saved-model-status');
+  const path = document.getElementById('ckpt-path');
+  const hasMetadata = checkpoint && !checkpoint.unavailable;
+  stats.hidden = !hasMetadata;
+  status.hidden = Boolean(hasMetadata);
+  path.hidden = !checkpoint;
+  path.textContent = checkpoint?.path ?? '';
+  if(!hasMetadata){
+    status.textContent = checkpoint ? '暂时无法读取检查点信息' :
+      (currentProject ? '尚未保存模型' : '请先选择项目');
+    return;
+  }
+  const preset = checkpoint.preset ?? '自定义模型';
+  const vocab = checkpoint.vocab_size.toLocaleString('zh-CN');
+  const architecture = checkpoint.hybrid ? '混合架构' : '旧全注意力';
+  document.getElementById('ckpt-model').textContent = `${preset} · ${architecture} · ${checkpoint.layers} 层 · ${vocab} 词表`;
+  document.getElementById('ckpt-iter').textContent = checkpoint.iter.toLocaleString('zh-CN');
+  document.getElementById('ckpt-loss').textContent = checkpoint.val_loss?.toFixed(4) ?? '—';
+}
 
 function drawChart(id, data, color){
   const cv = document.getElementById(id);
@@ -187,6 +226,7 @@ async function createProject(){
 
 function switchProject(name){
   currentProject = name || null;
+  renderCheckpoint(null);
   // 切项目 = 换整个工作上下文，先清掉上一个项目残留的瞬时 UI
   document.getElementById('gen-out').textContent = '（训练一段时间后点生成，看看效果）';
   document.getElementById('gen-prompt').value = '';
@@ -201,8 +241,13 @@ function switchProject(name){
 
 async function setPreset(preset){
   if(!currentProject) return;
-  await fetch(`/api/projects/${currentProject}/preset`,{method:'POST',
-    headers:{'Content-Type':'application/json'},body:JSON.stringify({preset})});
+  const project = currentProject;
+  const r = await fetch(`/api/projects/${project}/preset`,{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({preset})})
+    .then(r=>r.json());
+  if(currentProject !== project) return;
+  document.getElementById('data-msg').textContent = r.ok ? '' : r.msg;
+  refresh();
 }
 
 async function uploadFiles(){
@@ -291,14 +336,17 @@ async function refresh(){
     return;
   }
   try{
-    const proj = `?project=${encodeURIComponent(currentProject)}`;
+    const project = currentProject;
+    const proj = `?project=${encodeURIComponent(project)}`;
     const [m,s,projs] = await Promise.all([
       fetch('/api/metrics'+proj).then(r=>r.json()),
       fetch('/api/status'+proj).then(r=>r.json()),
       fetch('/api/projects').then(r=>r.json()),
     ]);
+    if(currentProject !== project) return;
+    renderCheckpoint(m.checkpoint);
     // 文件列表 + 预设同步 + 推荐提示
-    const meP = projs.projects.find(p=>p.name===currentProject) || {};
+    const meP = projs.projects.find(p=>p.name===project) || {};
     const fl = document.getElementById('file-list');
     fl.innerHTML = (meP.data_files||[]).map(f=>
       `<div>${f.name} — ${(f.size/1e6).toFixed(1)}MB</div>`).join('') || '<div>（还没有数据，请先上传）</div>';
@@ -308,7 +356,8 @@ async function refresh(){
     if(!meP.data_mb){
       hint.textContent = '（上传数据后自动推荐）';
     } else {
-      const reco = await fetch(`/api/projects/${currentProject}/recommend`).then(r=>r.json());
+      const reco = await fetch(`/api/projects/${project}/recommend`).then(r=>r.json());
+      if(currentProject !== project) return;
       if(reco.ok){
         const match = reco.preset === meP.preset;
         hint.textContent = match
@@ -331,10 +380,13 @@ async function refresh(){
     else if(s.training){ badge.textContent='● 训练中'; badge.className='running'; }
     else if(m.done){ badge.textContent='✓ 已完成/早停'; badge.className='done'; }
     else { badge.textContent='○ 空闲'; badge.className=''; }
-    document.getElementById('btn-start').disabled = s.training || s.preparing || !s.prepared;
+    document.getElementById('btn-start').disabled = s.training || s.preparing || !s.prepared || s.needs_tokenizer_reprocess;
     document.getElementById('btn-stop').disabled = !s.training;
     document.getElementById('btn-prep').disabled = s.preparing || s.training;
-    document.getElementById('btn-gen').disabled = !s.has_ckpt;
+    const legacyCheckpoint = m.checkpoint?.hybrid === false;
+    const genButton = document.getElementById('btn-gen');
+    genButton.disabled = !s.has_ckpt || legacyCheckpoint;
+    genButton.title = legacyCheckpoint ? '请先训练混合模型' : '';
     // 处理中：持续拉取并显示处理日志
     if(s.preparing){
       document.getElementById('prep-log').classList.add('show');
@@ -342,10 +394,12 @@ async function refresh(){
     } else if(document.getElementById('prep-log').classList.contains('show')){
       // 刚处理完：拉最后一次日志，提示完成
       pollPrepLog();
-      if(s.prepared)
+      if(s.prepared && !s.needs_tokenizer_reprocess)
         document.getElementById('data-msg').textContent = '处理完成，可以开始训练了';
     }
-    if(meP.needs_reprocess && !s.preparing)
+    if(s.needs_tokenizer_reprocess && !s.preparing)
+      document.getElementById('data-msg').textContent = '预设词表已变更，请重新处理语料';
+    else if(meP.needs_reprocess && !s.preparing)
       document.getElementById('data-msg').textContent = '数据已变更，请重新处理并重新训练';
   }catch(e){ /* 后端未就绪，忽略 */ }
 }

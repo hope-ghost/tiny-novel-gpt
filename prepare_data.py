@@ -14,7 +14,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 import argparse
-from config import model_config as mc, train_config as tc, use_project
+from config import DEFAULT_VOCAB_SIZE, model_config as mc, train_config as tc, use_project
 
 
 def read_corpus():
@@ -31,14 +31,14 @@ def read_corpus():
     return "\n".join(texts)
 
 
-def train_tokenizer(text):
+def train_tokenizer(text, *, vocab_size):
     """用 BPE 训练一个中文分词器。BPE 能自动发现常用字/词组合。"""
     tokenizer = Tokenizer(models.BPE(unk_token="<unk>"))
     # 按字节切分，中文每个字是多个字节，BPE 会把常见组合合并成一个 token
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tokenizer.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(
-        vocab_size=mc.vocab_size,
+        vocab_size=vocab_size,
         special_tokens=["<unk>", "<bos>", "<eos>"],  # 未知/开头/结尾
         min_frequency=2,
         initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
@@ -50,9 +50,6 @@ def train_tokenizer(text):
             yield text[i:i + step]
     print("训练 BPE 分词器中...")
     tokenizer.train_from_iterator(chunks(), trainer=trainer, length=len(text))
-    tok_path = os.path.join(tc.out_dir, "tokenizer.json")
-    tokenizer.save(tok_path)
-    print(f"分词器已保存到 {tok_path}，实际词表大小 {tokenizer.get_vocab_size()}")
     return tokenizer
 
 
@@ -65,14 +62,15 @@ def encode_and_save(text, tokenizer):
     train_ids, val_ids = ids[:split], ids[split:]
     train_ids.tofile(os.path.join(tc.out_dir, "train.bin"))
     val_ids.tofile(os.path.join(tc.out_dir, "val.bin"))
-    # 保存元信息，训练时读取。同时回填全局 mc，供 mark_prepared 记录
-    mc.vocab_size = tokenizer.get_vocab_size()
+    # 记录实际词表大小和分词器训练时使用的目标大小。
+    vocab_size = tokenizer.get_vocab_size()
     with open(os.path.join(tc.out_dir, "meta.pkl"), "wb") as f:
-        pickle.dump({"vocab_size": mc.vocab_size}, f)
+        pickle.dump({"vocab_size": vocab_size, "target_vocab_size": mc.vocab_size}, f)
     print(f"总 token 数 {n:,}  训练集 {len(train_ids):,}  验证集 {len(val_ids):,}")
+    return vocab_size
 
 
-def mark_prepared(project):
+def mark_prepared(project, vocab_size):
     """处理完成后更新 project.json：prepared=true、记录词表大小、清除重处理标记。"""
     if not project:
         return
@@ -86,7 +84,8 @@ def mark_prepared(project):
             meta = json.load(f)
         meta["prepared"] = True
         meta["needs_reprocess"] = False
-        meta["vocab_size"] = mc.vocab_size
+        meta["vocab_size"] = vocab_size
+        meta["target_vocab_size"] = mc.vocab_size
         with open(mj, "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
     except (json.JSONDecodeError, OSError):
@@ -102,14 +101,23 @@ def main():
         use_project(args.project)  # 切到该项目的 data_dir/out_dir，并应用其预设
 
     os.makedirs(tc.out_dir, exist_ok=True)
+    meta_path = os.path.join(tc.out_dir, "meta.pkl")
+    if os.path.exists(os.path.join(tc.out_dir, "ckpt.pt")) and os.path.exists(meta_path):
+        with open(meta_path, "rb") as f:
+            previous = pickle.load(f)
+        if previous.get("target_vocab_size", DEFAULT_VOCAB_SIZE) != mc.vocab_size:
+            raise SystemExit("当前输出目录已有模型，请用独立项目测试不同词表。")
     print("== 1/3 读取语料 ==")
     text = read_corpus()
     print(f"语料总字符数 {len(text):,}")
     print("== 2/3 训练分词器 ==")
-    tokenizer = train_tokenizer(text)
+    tokenizer = train_tokenizer(text, vocab_size=mc.vocab_size)
+    tok_path = os.path.join(tc.out_dir, "tokenizer.json")
+    tokenizer.save(tok_path)
+    print(f"分词器已保存到 {tok_path}，实际词表大小 {tokenizer.get_vocab_size()}")
     print("== 3/3 编码并保存 ==")
-    encode_and_save(text, tokenizer)
-    mark_prepared(args.project)
+    vocab_size = encode_and_save(text, tokenizer)
+    mark_prepared(args.project, vocab_size)
     print("完成！接下来可以开始训练")
 
 

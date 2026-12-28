@@ -11,25 +11,46 @@
   选大了会过拟合（验证loss不降反升），选小了学不到位。拿不准就选小的。
   运行  python recommend.py  可根据你的数据自动推荐。
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # ============ 在这里选预设 ============
-PRESET = "tiny"   # micro / tiny / small / medium
+PRESET = "tiny"   # micro / tiny / tiny-deep / small / medium
 # ====================================
+
+DEFAULT_VOCAB_SIZE = 16000
 
 # 每档预设：(层数, Q头数, KV头数, 维度, dropout)。数据越少 → 模型越小、dropout越大
 # n_kv_head < n_head 即启用 GQA（多个 Q 头共享 KV），省显存；n_head 须能被 n_kv_head 整除
 PRESETS = {
     "micro":  dict(n_layer=4, n_head=4, n_kv_head=2, n_embd=256, dropout=0.2),
     "tiny":   dict(n_layer=6, n_head=6, n_kv_head=2, n_embd=384, dropout=0.2),
+    "tiny-deep": dict(n_layer=8, n_head=6, n_kv_head=2, n_embd=384, dropout=0.2, vocab_size=8192),
     "small":  dict(n_layer=8, n_head=8, n_kv_head=4, n_embd=512, dropout=0.1),
     "medium": dict(n_layer=12, n_head=10, n_kv_head=2, n_embd=640, dropout=0.1),
 }
 
 
+def normalize_preset(preset):
+    return "tiny" if preset == "tiny-hybrid" else preset
+
+
+def preset_vocab_size(preset):
+    return PRESETS.get(normalize_preset(preset), {}).get("vocab_size", DEFAULT_VOCAB_SIZE)
+
+
+def hybrid_conv_layers(n_layer):
+    """卷积与 GQA 交替，最后一层用全局注意力。"""
+    return tuple(range(0, n_layer - 1, 2))
+
+
+def has_hybrid_layout(cfg):
+    conv_layers = getattr(cfg, "conv_layers", ())
+    return bool(conv_layers) and conv_layers == hybrid_conv_layers(cfg.n_layer)
+
+
 @dataclass
 class ModelConfig:
-    vocab_size: int = 16000   # 分词器词表大小，需与 prepare_data 一致
+    vocab_size: int = preset_vocab_size(PRESET)
     block_size: int = 512     # 上下文长度（一次能看多少个 token）
     n_layer: int = PRESETS[PRESET]["n_layer"]
     n_head: int = PRESETS[PRESET]["n_head"]
@@ -37,6 +58,11 @@ class ModelConfig:
     n_embd: int = PRESETS[PRESET]["n_embd"]
     dropout: float = PRESETS[PRESET]["dropout"]
     bias: bool = False        # 线性层是否用 bias，False 更快更稳（RMSNorm 无 bias）
+    qk_norm: bool = False     # 对 RoPE 后的 Q、K 按注意力头做 RMS 归一化
+    conv_layers: tuple[int, ...] = field(init=False)
+
+    def __post_init__(self):
+        self.conv_layers = hybrid_conv_layers(self.n_layer)
 
 
 @dataclass
@@ -102,12 +128,14 @@ def project_paths(name):
 
 def apply_preset(preset_name):
     """把指定预设应用到全局 model_config（脚本按项目覆盖时用）。"""
-    p = PRESETS[preset_name]
+    p = PRESETS[normalize_preset(preset_name)]
     model_config.n_layer = p["n_layer"]
     model_config.n_head = p["n_head"]
     model_config.n_kv_head = p["n_kv_head"]
     model_config.n_embd = p["n_embd"]
     model_config.dropout = p["dropout"]
+    model_config.vocab_size = preset_vocab_size(preset_name)
+    model_config.conv_layers = hybrid_conv_layers(model_config.n_layer)
 
 
 def use_project(name):
@@ -123,8 +151,9 @@ def use_project(name):
         try:
             with open(paths["meta_json"], "r", encoding="utf-8") as f:
                 meta = json.load(f)
-            if meta.get("preset") in PRESETS:
-                apply_preset(meta["preset"])
+            preset = normalize_preset(meta.get("preset"))
+            if preset in PRESETS:
+                apply_preset(preset)
         except (json.JSONDecodeError, OSError):
             pass
     return paths

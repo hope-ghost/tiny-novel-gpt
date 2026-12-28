@@ -7,6 +7,10 @@ import sys
 import math
 import time
 import pickle
+import shutil
+import tempfile
+import uuid
+from dataclasses import replace
 import numpy as np
 import torch
 
@@ -16,7 +20,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import json
 import argparse
-from config import model_config as mc, train_config as tc, use_project
+from config import DEFAULT_VOCAB_SIZE, has_hybrid_layout, model_config as mc, train_config as tc, use_project
 from model import GPT
 
 # 这三个路径在 __main__ 里按 --project 重新派生（见文件末尾）
@@ -37,6 +41,36 @@ def log_metric(record):
     """把一条指标以 JSON 行追加写入日志，面板轮询这个文件画曲线。"""
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def save_checkpoint(state):
+    """写完权重后再替换检查点，便于面板读取完整的文件。"""
+    temp = tempfile.NamedTemporaryFile(dir=os.path.dirname(CKPT_PATH), prefix="ckpt-", suffix=".tmp",
+                                       delete=False)
+    try:
+        with temp:
+            torch.save(state, temp)
+        for attempt in range(5):
+            try:
+                os.replace(temp.name, CKPT_PATH)
+                break
+            except PermissionError:
+                # Windows 可能暂时锁住正在读取的目标文件。
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if os.path.exists(temp.name):
+            os.remove(temp.name)
+
+
+def archive_legacy_checkpoint():
+    archive = os.path.join(tc.out_dir, f"legacy-{uuid.uuid4().hex[:8]}")
+    os.mkdir(archive)
+    if os.path.exists(LOG_PATH):
+        shutil.copy2(LOG_PATH, archive)
+    os.rename(CKPT_PATH, os.path.join(archive, os.path.basename(CKPT_PATH)))
+    print(f"旧全注意力检查点已归档到 {archive}，使用现有分词数据从头训练混合模型。")
 
 
 def get_batch(split):
@@ -87,22 +121,26 @@ def setup():
     torch.manual_seed(tc.seed)
     torch.backends.cuda.matmul.allow_tf32 = True   # 允许 TF32，A卡/N卡矩阵乘更快
     torch.backends.cudnn.allow_tf32 = True
-    # 读取分词器实际词表大小，覆盖 config 里的默认值
+    # 保留预设中的目标词表大小，模型用分词器实际生成的词表大小。
+    cfg = mc
     meta_path = os.path.join(tc.out_dir, "meta.pkl")
     if os.path.exists(meta_path):
         with open(meta_path, "rb") as f:
-            mc.vocab_size = pickle.load(f)["vocab_size"]
+            data_meta = pickle.load(f)
+        if data_meta.get("target_vocab_size", DEFAULT_VOCAB_SIZE) != mc.vocab_size:
+            raise SystemExit("当前预设的词表与已处理的数据不符，请先重新处理语料。")
+        cfg = replace(mc, vocab_size=data_meta["vocab_size"])
     device_type = "cuda" if "cuda" in tc.device else "cpu"
     ptdtype = {"float32": torch.float32, "bfloat16": torch.bfloat16,
                "float16": torch.float16}[tc.dtype]
     ctx = (torch.amp.autocast(device_type=device_type, dtype=ptdtype)
            if device_type == "cuda" else torch.no_grad())
-    return device_type, ptdtype, ctx
+    return device_type, ptdtype, ctx, cfg
 
 
 def main():
-    device_type, ptdtype, ctx = setup()
-    model = GPT(mc).to(tc.device)
+    device_type, ptdtype, ctx, cfg = setup()
+    model = GPT(cfg).to(tc.device)
     print(f"模型参数量: {model.num_params()/1e6:.2f}M")
     optimizer = model.configure_optimizers(
         tc.weight_decay, tc.learning_rate, (tc.beta1, tc.beta2), device_type)
@@ -113,21 +151,24 @@ def main():
     # 断点续训：存在 ckpt 就加载
     if os.path.exists(CKPT_PATH):
         # weights_only=False：checkpoint 是我们自己存的（含 ModelConfig 对象），可信
-        ck = torch.load(CKPT_PATH, map_location=tc.device, weights_only=False)
-        try:
-            model.load_state_dict(ck["model"])
-            optimizer.load_state_dict(ck["optimizer"])
+        ck = torch.load(CKPT_PATH, map_location="cpu", weights_only=False)
+        old_cfg = ck.get("model_config")
+        if not getattr(old_cfg, "conv_layers", ()):
+            archive_legacy_checkpoint()
+        else:
+            if not has_hybrid_layout(old_cfg):
+                raise SystemExit("混合模型断点与当前层布局不匹配，请使用原预设或新建项目。")
+            if getattr(old_cfg, "qk_norm", False) != cfg.qk_norm:
+                raise SystemExit("断点使用的 QK-Norm 设置不同，请使用原配置或新建项目。")
+            try:
+                model.load_state_dict(ck["model"])
+                optimizer.load_state_dict(ck["optimizer"])
+            except (RuntimeError, ValueError) as exc:
+                raise SystemExit("混合模型断点与当前预设不匹配，请使用原预设或新建项目。") from exc
             iter_num, best_val = ck["iter_num"], ck["best_val"]
             print(f"发现断点 {CKPT_PATH}（iter {iter_num}），继续训练")
-        except RuntimeError:
-            # 结构不匹配：多半是改了 PRESET 预设。提示用户，不覆盖旧模型
-            print("=" * 56)
-            print("断点结构与当前模型不一致（你可能改了 config.py 的 PRESET）。")
-            print(f"如要用新预设从头训练，请先删除旧断点：  del {CKPT_PATH}")
-            print("（删除前可备份：旧模型是之前预设训练的结果）")
-            print("=" * 56)
-            sys.exit(1)
-    elif os.path.exists(LOG_PATH):
+        del ck
+    if not os.path.exists(CKPT_PATH) and os.path.exists(LOG_PATH):
         os.remove(LOG_PATH)  # 全新训练：清掉旧日志，面板从头画
 
     log_metric({"type": "meta", "total_iters": tc.max_iters,
@@ -154,13 +195,13 @@ def main():
                 best_val = losses["val"]
                 no_improve = 0   # 创了新低，计数清零
                 raw = model._orig_mod if hasattr(model, "_orig_mod") else model
-                torch.save({
+                save_checkpoint({
                     "model": raw.state_dict(),
                     "optimizer": optimizer.state_dict(),
                     "iter_num": iter_num,
                     "best_val": best_val,
-                    "model_config": mc,
-                }, CKPT_PATH)
+                    "model_config": cfg,
+                })
                 print(f"  ↳ 验证 loss 新低，已保存到 {CKPT_PATH}")
             else:
                 no_improve += 1

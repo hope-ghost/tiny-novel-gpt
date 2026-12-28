@@ -17,7 +17,7 @@
 | **四档智能预设** | 按语料大小自动推荐 `micro` / `tiny` / `small` / `medium`，防过拟合 |
 | **早停 + 断点续训** | 验证 loss 不再改善自动停；随时中断，下次接着训 |
 | **中文 BPE 分词** | 自动学字词组合，无需自己造词表 |
-| **现代小模型架构** | RoPE 位置编码 + RMSNorm + SwiGLU + GQA，收敛更稳、更省显存 |
+| **混合架构** | 门控因果短卷积与全局 GQA 交替，搭配 RoPE、RMSNorm 和 SwiGLU |
 | **省显存设计** | bf16、梯度累积、memmap 读数据；默认设置约 2～5 GB 即可训 |
 | **代码精简可读** | 核心就 `model.py` + `train.py`，方便学习和改 |
 
@@ -75,9 +75,25 @@ python dashboard.py
 | `small` | ~33M | 30～150 MB | 8 / 8 / 512 | ~3 GB |
 | `medium` | ~70M | > 150 MB | 12 / 10 / 640 | ~5 GB |
 
-\*在 RTX 4060 Ti 上实测：`bfloat16`、`batch_size=16`、`block_size=512`、含 AdamW；`nvidia-smi` 因显存池缓存可能略高一点。把 `batch_size` 调到 8/4 可再明显降占用。
+\*显存列为切换混合架构前的参考值，测试配置为 RTX 4060 Ti、`bfloat16`、`batch_size=16`、`block_size=512` 和 AdamW。把 `batch_size` 调到 8/4 可降低占用。
 
 拿不准就选小的。也可运行 `python recommend.py` 查看推荐（命令行模式下扫描 `data/` 目录）。
+
+### 试用 8 层小模型
+
+新建项目后，可在面板手动选择 `tiny-deep`。它用 8 层、8,192 词表，约 15.74M 参数；`tiny` 用 6 层、16,000 词表，约 15.59M 参数。选择后处理语料，再从头训练。
+
+可以用自己的语料比较不同深度的混合模型。脚本先留出每个 TXT 最后约一成的章节（没有章节标题时按行切分），仅用其余语料训练分词器，然后在同一训练时长和显存上限下运行 `tiny`、`tiny-deep` 和启用 QK-Norm 的 `tiny-deep`。报告记录验证集每字节损失（BPB，越低越好）、吞吐、峰值显存和固定开头的续写样例。
+
+```powershell
+python compare_presets.py projects/我的项目/data --seconds 180 --vram-gib 4 --output projects/hybrid-depth-comparison.json
+```
+
+### 升级已有项目
+
+所有预设交替使用门控因果短卷积与全局 GQA。短卷积处理当前和前两个 token，全局注意力层可以访问完整的前文。6 层 `tiny` 使用 3 层短卷积和 3 层全局 GQA，设计参考了 LFM3 的短卷积分支。[LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B)
+
+原 `tiny-hybrid` 项目会显示为 `tiny`，已有混合模型可以继续训练和续写。原全注意力项目点击「开始训练」后，旧检查点及训练日志会归档到项目 `out/legacy-*` 目录，然后用已有分词数据从第 0 步训练混合模型。
 
 ---
 
@@ -163,20 +179,19 @@ python migrate_to_projects.py
 | 生成更保守 | 降低 `--temp`（如 0.6） |
 | 生成更有创意 | 提高 `--temp`（如 1.0），或调 `top_k` |
 
-**换预设后需重新处理数据并从头训练**（旧 `ckpt.pt` 结构不兼容，需删除后重来）。
+更换词表后需要重新处理数据。更换模型结构后需要从头训练，词表一致时可以复用处理好的数据。已有混合模型断点的项目可以通过新建项目试用其它预设。
 
 ---
 
 ## 技术栈
 
 - PyTorch + bf16 混合精度
-- 现代小模型架构：**RoPE**（旋转位置编码）、**RMSNorm**、**SwiGLU** 前馈、**GQA**（分组查询注意力）
+- 混合架构：门控因果短卷积、全局 **GQA**（分组查询注意力）、**RoPE**、**RMSNorm** 和 **SwiGLU**
 - AdamW、余弦退火学习率、梯度累积与裁剪
 - Flash Attention（`scaled_dot_product_attention`）
 - HuggingFace `tokenizers`（BPE）
 - Flask 面板
 
-> 架构说明：早期版本为 GPT-2 经典结构（绝对位置嵌入 + LayerNorm + GELU + MHA），现已升级为上述现代组件。若你有旧版本训练的 `ckpt.pt`，结构不兼容，需删除后重新训练（`train.py` 会自动检测并提示）。
 
 ---
 

@@ -6,10 +6,10 @@ echo   Install dependencies
 echo ============================================
 echo.
 echo [1/2] Installing PyTorch (CUDA 12.8)...
-pip install torch --index-url https://download.pytorch.org/whl/cu128
+python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
 echo.
 echo [2/2] Installing other dependencies...
-pip install "tokenizers>=0.15.0" "numpy>=1.24.0" "tqdm>=4.66.0" flask
+python -m pip install -r requirements.txt flask
 echo.
 echo Done.
 pause

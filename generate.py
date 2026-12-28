@@ -16,7 +16,7 @@ from tokenizers import Tokenizer
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from config import train_config as tc
+from config import ModelConfig, has_hybrid_layout, train_config as tc
 from model import GPT
 
 CKPT_PATH = os.path.join(tc.out_dir, "ckpt.pt")
@@ -32,10 +32,12 @@ def main():
     args = ap.parse_args()
 
     device = tc.device if torch.cuda.is_available() else "cpu"
-    tokenizer = Tokenizer.from_file(TOKENIZER_PATH)
-
     # 加载断点。checkpoint 里存了 model_config，保证结构一致
-    ck = torch.load(CKPT_PATH, map_location=device)
+    with torch.serialization.safe_globals([ModelConfig]):
+        ck = torch.load(CKPT_PATH, map_location="cpu", weights_only=True)
+    if not has_hybrid_layout(ck["model_config"]):
+        ap.exit(1, "该检查点使用旧架构，请先运行 train.py 训练混合模型。\n")
+    tokenizer = Tokenizer.from_file(TOKENIZER_PATH)
     model = GPT(ck["model_config"]).to(device)
     model.load_state_dict(ck["model"])
     model.eval()

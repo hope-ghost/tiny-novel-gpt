@@ -7,16 +7,19 @@ import re
 import sys
 import json
 import glob
+import math
 import pickle
 import subprocess
 import threading
+from functools import lru_cache
 from flask import Flask, jsonify, request, send_from_directory
 from werkzeug.utils import secure_filename
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from config import project_paths, PRESETS, PROJECTS_DIR
+from config import (DEFAULT_VOCAB_SIZE, PRESETS, PROJECTS_DIR, ModelConfig, has_hybrid_layout,
+                    normalize_preset, preset_vocab_size, project_paths)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -24,6 +27,7 @@ app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024   # 单次上传上限 500MB
 
 _proc_lock = threading.Lock()
+_checkpoint_read_lock = threading.Lock()
 _gen_cache = {}   # {project_name: (model, tokenizer, ckpt_mtime)}
 
 # 数据量 → 推荐预设 (上限MB, 预设名)
@@ -89,6 +93,11 @@ def recommend_preset(mb):
     return "medium"
 
 
+def needs_tokenizer_reprocess(meta):
+    prepared_vocab = meta.get("target_vocab_size", DEFAULT_VOCAB_SIZE)
+    return prepared_vocab != preset_vocab_size(meta.get("preset"))
+
+
 @app.route("/")
 def index():
     return send_from_directory(HERE, "dashboard.html")
@@ -107,7 +116,7 @@ def project_status(name):
             total += sz
     return {
         "name": name,
-        "preset": meta.get("preset", "tiny"),
+        "preset": normalize_preset(meta.get("preset", "tiny")),
         "data_files": data_files,
         "data_mb": round(total / 1e6, 1),
         "prepared": os.path.exists(p["train_bin"]),
@@ -176,7 +185,7 @@ def api_upload(name):
         meta["preset"] = recommend_preset(total / 1e6)
     save_meta(name, meta)
     return jsonify({"ok": True, "saved": saved,
-                    "preset": meta.get("preset"),
+                    "preset": normalize_preset(meta.get("preset")),
                     "needs_reprocess": meta.get("needs_reprocess", False)})
 
 
@@ -199,15 +208,24 @@ def api_recommend(name):
 def api_set_preset(name):
     """更新项目预设（处理/训练前可改）。"""
     data = request.get_json(force=True) or {}
-    preset = data.get("preset")
-    if preset not in PRESETS:
+    preset = normalize_preset(data.get("preset"))
+    if not isinstance(preset, str) or preset not in PRESETS:
         return jsonify({"ok": False, "msg": "无效预设"}), 400
-    meta = load_meta(name)
-    if meta is None:
-        return jsonify({"ok": False, "msg": "项目不存在"}), 404
-    meta["preset"] = preset
-    meta["preset_auto"] = False   # 用户手动选过，之后上传不再自动改
-    save_meta(name, meta)
+    with _proc_lock:
+        meta = load_meta(name)
+        if meta is None:
+            return jsonify({"ok": False, "msg": "项目不存在"}), 404
+        current = normalize_preset(meta.get("preset"))
+        changes_vocab = preset_vocab_size(preset) != preset_vocab_size(current)
+        if changes_vocab:
+            p = project_paths(name)
+            if _read_pid(p["pid"]) is not None or _read_pid(p["pid"] + ".prep") is not None:
+                return jsonify({"ok": False, "msg": "请等待当前处理或训练结束"}), 409
+            if os.path.exists(p["ckpt"]):
+                return jsonify({"ok": False, "msg": "原项目已有模型，请新建项目试用不同词表或架构"}), 409
+        meta["preset"] = preset
+        meta["preset_auto"] = False   # 用户手动选过，之后上传不再自动改
+        save_meta(name, meta)
     return jsonify({"ok": True})
 
 
@@ -257,6 +275,42 @@ def _require_project():
     return name, project_paths(name)
 
 
+@lru_cache(maxsize=32)
+def checkpoint_metadata(path, mtime_ns, size):
+    """每个文件版本只读取一次，张量留在 meta 设备上。"""
+    import torch
+
+    with _checkpoint_read_lock, torch.serialization.safe_globals([ModelConfig]):
+        try:
+            ckpt = torch.load(path, map_location="meta", mmap=True, weights_only=True)
+        except RuntimeError as exc:
+            if "mmap can only be used with files saved" not in str(exc):
+                raise
+            ckpt = torch.load(path, map_location="meta", weights_only=True)
+
+    cfg = ckpt["model_config"]
+    preset = next((name for name, spec in PRESETS.items()
+                   if all(getattr(cfg, key, None) == value
+                          for key, value in spec.items() if key != "vocab_size")), None)
+    val_loss = float(ckpt["best_val"])
+    return {"preset": preset, "hybrid": has_hybrid_layout(cfg), "layers": cfg.n_layer, "vocab_size": cfg.vocab_size,
+            "iter": int(ckpt["iter_num"]), "val_loss": val_loss if math.isfinite(val_loss) else None}
+
+
+def checkpoint_summary(path):
+    try:
+        stat = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"path": path, "unavailable": True}
+    try:
+        return {"path": path, **checkpoint_metadata(path, stat.st_mtime_ns, stat.st_size)}
+    except (OSError, RuntimeError, EOFError, pickle.UnpicklingError, ImportError,
+            AttributeError, KeyError, TypeError, ValueError):
+        return {"path": path, "unavailable": True}
+
+
 @app.route("/api/metrics")
 def api_metrics():
     """读取指定项目的训练日志，返回指标点。"""
@@ -283,7 +337,8 @@ def api_metrics():
                     meta = r
                 elif t in ("done", "earlystop"):
                     done = True
-    return jsonify({"train": train_pts, "eval": eval_pts, "meta": meta, "done": done})
+    return jsonify({"train": train_pts, "eval": eval_pts, "meta": meta, "done": done,
+                    "checkpoint": checkpoint_summary(p["ckpt"])})
 
 
 @app.route("/api/status")
@@ -294,10 +349,13 @@ def api_status():
         return p
     pid = _read_pid(p["pid"])
     prep = _read_pid(p["pid"] + ".prep")
+    prepared = os.path.exists(p["train_bin"])
+    needs_reprocess = prepared and needs_tokenizer_reprocess(load_meta(name) or {})
     return jsonify({"training": pid is not None, "pid": pid,
                     "preparing": prep is not None,
                     "has_ckpt": os.path.exists(p["ckpt"]),
-                    "prepared": os.path.exists(p["train_bin"])})
+                    "prepared": prepared,
+                    "needs_tokenizer_reprocess": needs_reprocess})
 
 
 @app.route("/api/train/start", methods=["POST"])
@@ -308,8 +366,12 @@ def api_train_start():
     with _proc_lock:
         if _read_pid(p["pid"]) is not None:
             return jsonify({"ok": False, "msg": "训练已在运行中"}), 400
+        if _read_pid(p["pid"] + ".prep") is not None:
+            return jsonify({"ok": False, "msg": "请等待数据处理完成"}), 409
         if not os.path.exists(p["train_bin"]):
             return jsonify({"ok": False, "msg": "请先处理数据"}), 400
+        if needs_tokenizer_reprocess(load_meta(name) or {}):
+            return jsonify({"ok": False, "msg": "预设词表已变更，请重新处理语料"}), 409
         proc = subprocess.Popen(
             [sys.executable, os.path.join(HERE, "train.py"), "--project", name],
             cwd=HERE)
@@ -380,6 +442,9 @@ def api_generate():
             return p
         if not os.path.exists(p["ckpt"]):
             return jsonify({"ok": False, "msg": "该项目还没有训练好的模型"}), 400
+        checkpoint = checkpoint_summary(p["ckpt"])
+        if checkpoint and checkpoint.get("hybrid") is False:
+            return jsonify({"ok": False, "msg": "该检查点使用旧架构，请先训练混合模型"}), 409
         data = request.get_json(force=True) or {}
         prompt = data.get("prompt", "")
         tokens = int(data.get("tokens", 200))

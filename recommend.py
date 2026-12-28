@@ -36,7 +36,7 @@ def main():
             else:
                 print(f"（当前已是 \"{PRESET}\"，无需改动）")
             break
-    print("\n提示：换预设后需重新训练（旧断点结构不同，删掉 out/ckpt.pt 重来）")
+    print("\n提示：更换模型预设需要从头训练。已有混合模型可通过新项目试用其它预设。")
 
 
 if __name__ == "__main__":
