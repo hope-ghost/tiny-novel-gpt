@@ -1,10 +1,9 @@
-"""数据预处理：读 data/ 下所有 txt → 训练 BPE 分词器 → 编码为二进制 token 文件。
+"""数据预处理：读 data/ 下的 TXT 和 EPUB → 训练 BPE 分词器 → 编码为二进制 token 文件。
 运行一次即可：  python prepare_data.py
 产物都放在 out/ 下：tokenizer.json、train.bin、val.bin、meta.pkl
 """
 import os
 import sys
-import glob
 import pickle
 import numpy as np
 from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
@@ -12,22 +11,29 @@ from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
 # Windows 控制台默认 GBK，强制 UTF-8 输出，保证中文不乱码
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 
 import argparse
-from config import DEFAULT_VOCAB_SIZE, model_config as mc, train_config as tc, use_project
+from config import (DEFAULT_VOCAB_SIZE, PRETRAINED, mark_prepared, model_config as mc,
+                    read_project_meta, train_config as tc, use_project)
+from novel_text import EpubError, novel_files, read_novel
 
 
 def read_corpus():
-    """读取 data/ 下所有 .txt，合并成一个大字符串。"""
-    files = glob.glob(os.path.join(tc.data_dir, "*.txt"))
+    """读取 data/ 下的小说正文，合并成一个大字符串。"""
+    files = novel_files(tc.data_dir)
     if not files:
         raise FileNotFoundError(
-            f"在 {tc.data_dir}/ 里没找到任何 .txt 文件，请先把小说文本放进去")
+            f"在 {tc.data_dir}/ 里没找到 .txt 或 .epub 文件，请先把小说文本放进去")
     texts = []
-    for f in files:
-        with open(f, "r", encoding="utf-8", errors="ignore") as fh:
-            texts.append(fh.read())
-        print(f"  读入 {f} ({os.path.getsize(f)/1e6:.1f} MB)")
+    for path in files:
+        text = read_novel(path)
+        if text:
+            texts.append(text)
+        print(f"  读入 {path} ({len(text):,} 字符)")
+    if not texts:
+        raise ValueError("小说清理后没有可用正文。")
     return "\n".join(texts)
 
 
@@ -70,28 +76,6 @@ def encode_and_save(text, tokenizer):
     return vocab_size
 
 
-def mark_prepared(project, vocab_size):
-    """处理完成后更新 project.json：prepared=true、记录词表大小、清除重处理标记。"""
-    if not project:
-        return
-    import json
-    from config import project_paths
-    mj = project_paths(project)["meta_json"]
-    if not os.path.exists(mj):
-        return
-    try:
-        with open(mj, "r", encoding="utf-8") as f:
-            meta = json.load(f)
-        meta["prepared"] = True
-        meta["needs_reprocess"] = False
-        meta["vocab_size"] = vocab_size
-        meta["target_vocab_size"] = mc.vocab_size
-        with open(mj, "w", encoding="utf-8") as f:
-            json.dump(meta, f, ensure_ascii=False, indent=2)
-    except (json.JSONDecodeError, OSError):
-        pass
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--project", type=str, default=None,
@@ -99,25 +83,42 @@ def main():
     args = ap.parse_args()
     if args.project:
         use_project(args.project)  # 切到该项目的 data_dir/out_dir，并应用其预设
+    if (read_project_meta(args.project) or {}).get("mode") == PRETRAINED:
+        from pretrain import prepare
+        try:
+            prepare(args.project)
+        except (EpubError, OSError, RuntimeError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
+        return
 
     os.makedirs(tc.out_dir, exist_ok=True)
     meta_path = os.path.join(tc.out_dir, "meta.pkl")
-    if os.path.exists(os.path.join(tc.out_dir, "ckpt.pt")) and os.path.exists(meta_path):
+    has_checkpoint = os.path.exists(os.path.join(tc.out_dir, "ckpt.pt"))
+    if has_checkpoint and os.path.exists(meta_path):
         with open(meta_path, "rb") as f:
             previous = pickle.load(f)
         if previous.get("target_vocab_size", DEFAULT_VOCAB_SIZE) != mc.vocab_size:
             raise SystemExit("当前输出目录已有模型，请用独立项目测试不同词表。")
     print("== 1/3 读取语料 ==")
-    text = read_corpus()
+    try:
+        text = read_corpus()
+    except (ValueError, FileNotFoundError) as exc:
+        raise SystemExit(str(exc)) from exc
     print(f"语料总字符数 {len(text):,}")
-    print("== 2/3 训练分词器 ==")
-    tokenizer = train_tokenizer(text, vocab_size=mc.vocab_size)
     tok_path = os.path.join(tc.out_dir, "tokenizer.json")
-    tokenizer.save(tok_path)
-    print(f"分词器已保存到 {tok_path}，实际词表大小 {tokenizer.get_vocab_size()}")
+    if has_checkpoint:
+        if not os.path.isfile(tok_path):
+            raise SystemExit("当前模型缺少原分词器文件，请恢复 tokenizer.json 或使用独立项目。")
+        print("== 2/3 复用现有模型的分词器 ==")
+        tokenizer = Tokenizer.from_file(tok_path)
+    else:
+        print("== 2/3 训练分词器 ==")
+        tokenizer = train_tokenizer(text, vocab_size=mc.vocab_size)
+        tokenizer.save(tok_path)
+        print(f"分词器已保存到 {tok_path}，实际词表大小 {tokenizer.get_vocab_size()}")
     print("== 3/3 编码并保存 ==")
     vocab_size = encode_and_save(text, tokenizer)
-    mark_prepared(args.project, vocab_size)
+    mark_prepared(args.project, vocab_size, mc.vocab_size)
     print("完成！接下来可以开始训练")
 
 

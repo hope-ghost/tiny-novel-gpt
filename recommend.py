@@ -1,14 +1,13 @@
 """根据 data/ 里的语料大小，推荐该用哪档模型预设。
 用法：  python recommend.py
 """
-import os
 import sys
-import glob
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 from config import train_config as tc, PRESET
+from novel_text import corpus_size, novel_files
 
 # (上限MB, 预设名, 参数量, 说明)
 TABLE = [
@@ -20,13 +19,13 @@ TABLE = [
 
 
 def main():
-    files = glob.glob(os.path.join(tc.data_dir, "*.txt"))
+    files = novel_files(tc.data_dir)
     if not files:
-        print(f"data/ 里没有 txt 文件。请先放入小说文本。")
+        print(f"{tc.data_dir}/ 里没有 .txt 或 .epub 文件。请先放入小说文本。")
         return
-    total = sum(os.path.getsize(f) for f in files)
+    total = sum(corpus_size(path) for path in files)
     mb = total / 1e6
-    print(f"检测到 {len(files)} 个文件，共 {mb:.1f} MB")
+    print(f"检测到 {len(files)} 个文件，正文数据量 {mb:.1f} MB")
     for limit, name, params, desc in TABLE:
         if mb < limit:
             print(f"\n推荐预设：\"{name}\"（{params} 参数）—— {desc}")

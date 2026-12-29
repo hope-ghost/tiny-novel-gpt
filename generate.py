@@ -16,7 +16,8 @@ from tokenizers import Tokenizer
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from config import ModelConfig, has_hybrid_layout, train_config as tc
+from config import (PRETRAINED, ModelConfig, has_hybrid_layout, project_paths,
+                    read_project_meta, train_config as tc)
 from model import GPT
 
 CKPT_PATH = os.path.join(tc.out_dir, "ckpt.pt")
@@ -29,15 +30,29 @@ def main():
     ap.add_argument("--tokens", type=int, default=300)
     ap.add_argument("--temp", type=float, default=0.8)
     ap.add_argument("--top_k", type=int, default=200)
+    ap.add_argument("--project", help="项目名；默认使用根目录 out/")
+    ap.add_argument("--base-only", action="store_true", help="用未经 LoRA 训练的底座续写")
     args = ap.parse_args()
 
     device = tc.device if torch.cuda.is_available() else "cpu"
+    if (read_project_meta(args.project) or {}).get("mode") == PRETRAINED:
+        from pretrain import generate
+        try:
+            text, _ = generate(args.project, args.prompt, tokens=args.tokens, temp=args.temp,
+                               top_k=args.top_k, base_only=args.base_only, device=device)
+            print(text)
+        except (OSError, RuntimeError, ValueError) as exc:
+            ap.exit(1, f"{exc}\n")
+        return
+    if args.base_only:
+        ap.error("--base-only 仅用于继续预训练项目")
+    paths = project_paths(args.project) if args.project else None
     # 加载断点。checkpoint 里存了 model_config，保证结构一致
     with torch.serialization.safe_globals([ModelConfig]):
-        ck = torch.load(CKPT_PATH, map_location="cpu", weights_only=True)
+        ck = torch.load(paths["ckpt"] if paths else CKPT_PATH, map_location="cpu", weights_only=True)
     if not has_hybrid_layout(ck["model_config"]):
         ap.exit(1, "该检查点使用旧架构，请先运行 train.py 训练混合模型。\n")
-    tokenizer = Tokenizer.from_file(TOKENIZER_PATH)
+    tokenizer = Tokenizer.from_file(paths["tokenizer"] if paths else TOKENIZER_PATH)
     model = GPT(ck["model_config"]).to(device)
     model.load_state_dict(ck["model"])
     model.eval()

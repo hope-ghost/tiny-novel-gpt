@@ -12,6 +12,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 from config import DEFAULT_VOCAB_SIZE, PRESETS, ModelConfig, TrainConfig
 from model import GPT
+from novel_text import EpubError, novel_files, read_novel
 from prepare_data import train_tokenizer
 
 
@@ -24,8 +25,8 @@ GIB = 1024 ** 3
 def split_corpus(data_dir):
     """留出每部小说最后约一成的章节；没有章节标题时按行切分。"""
     train, held_out = [], []
-    for path in sorted(data_dir.glob("*.txt")):
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    for path in sorted(novel_files(data_dir)):
+        text = read_novel(path, encoding="utf-8-sig", errors="replace")
         target = int(len(text) * 0.9)
         # 标题匹配很稀疏时，避免把大半本书误划为验证集。
         headings = [m.start() for m in CHAPTER_HEADING.finditer(text, int(len(text) * 0.8))
@@ -39,7 +40,7 @@ def split_corpus(data_dir):
             train.append(text[:cut])
             held_out.append(text[cut:])
     if not train:
-        raise SystemExit(f"{data_dir} 中没有足够的 TXT 语料。")
+        raise SystemExit(f"{data_dir} 中没有足够的 TXT 或 EPUB 语料。")
     return "\n".join(train), held_out
 
 
@@ -153,7 +154,7 @@ def run_trial(name, cfg, tc, data, sequences, scored_bytes, tokenizer, seconds):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("data_dir", type=Path, help="包含训练小说 TXT 的目录")
+    parser.add_argument("data_dir", type=Path, help="包含 TXT 或 EPUB 小说的目录")
     parser.add_argument("--seconds", type=float, default=180, help="每组训练秒数")
     parser.add_argument("--vram-gib", type=float, default=4, help="PyTorch CUDA 分配器上限（GiB）")
     parser.add_argument("--output", type=Path, help="JSON 报告路径")
@@ -167,7 +168,10 @@ def main():
     total_vram = torch.cuda.get_device_properties(0).total_memory
     torch.cuda.set_per_process_memory_fraction(min(args.vram_gib * GIB / total_vram, 1.0))
 
-    text, held_out = split_corpus(args.data_dir)
+    try:
+        text, held_out = split_corpus(args.data_dir)
+    except EpubError as exc:
+        raise SystemExit(str(exc)) from exc
     print(f"训练文本 {len(text):,} 字符，留出 {sum(map(len, held_out)):,} 字符", flush=True)
     tc = TrainConfig()
     defaults = ModelConfig(vocab_size=DEFAULT_VOCAB_SIZE)

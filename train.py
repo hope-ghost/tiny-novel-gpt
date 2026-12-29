@@ -17,10 +17,13 @@ import torch
 # Windows 控制台默认 GBK，强制 UTF-8 输出，保证中文不乱码
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 
 import json
 import argparse
-from config import DEFAULT_VOCAB_SIZE, has_hybrid_layout, model_config as mc, train_config as tc, use_project
+from config import (DEFAULT_VOCAB_SIZE, PRETRAINED, has_hybrid_layout, model_config as mc,
+                    read_project_meta, train_config as tc, use_project)
 from model import GPT
 
 # 这三个路径在 __main__ 里按 --project 重新派生（见文件末尾）
@@ -43,16 +46,17 @@ def log_metric(record):
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def save_checkpoint(state):
+def save_checkpoint(state, path=None):
     """写完权重后再替换检查点，便于面板读取完整的文件。"""
-    temp = tempfile.NamedTemporaryFile(dir=os.path.dirname(CKPT_PATH), prefix="ckpt-", suffix=".tmp",
+    path = path or CKPT_PATH
+    temp = tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix="ckpt-", suffix=".tmp",
                                        delete=False)
     try:
         with temp:
             torch.save(state, temp)
         for attempt in range(5):
             try:
-                os.replace(temp.name, CKPT_PATH)
+                os.replace(temp.name, path)
                 break
             except PermissionError:
                 # Windows 可能暂时锁住正在读取的目标文件。
@@ -247,7 +251,11 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--project", type=str, default=None,
                     help="项目名；不给则用 config.py 里的默认 data/out")
+    ap.add_argument("--steps", type=int, help="继续预训练的总步数，默认约一轮语料")
     args = ap.parse_args()
+    pretrained = (read_project_meta(args.project) or {}).get("mode") == PRETRAINED
+    if args.steps is not None and (not pretrained or args.steps < 1):
+        ap.error("--steps 仅用于继续预训练，必须是正整数")
     if args.project:
         use_project(args.project)     # 切 data_dir/out_dir + 应用该项目预设
         set_paths_for_out_dir()       # 三个文件路径跟着 out_dir 重新派生
@@ -257,7 +265,15 @@ if __name__ == "__main__":
     with open(PID_PATH, "w") as f:
         f.write(str(os.getpid()))
     try:
-        main()
+        if pretrained:
+            from pretrain import train
+            try:
+                train(args.project, steps=args.steps, log=log_metric, save=save_checkpoint)
+            except Exception as exc:
+                log_metric({"type": "error", "msg": str(exc)})
+                raise
+        else:
+            main()
     except KeyboardInterrupt:
         print("训练被中断。")
     finally:

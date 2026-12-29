@@ -1,7 +1,7 @@
 """集中管理所有超参数。改这里就够了，其它文件从这里读。
 
 【重要】根据你的语料大小选预设，改下面的 PRESET 变量即可：
-  数据量(txt总大小)   推荐预设      参数量    说明
+  正文数据量           推荐预设      参数量    说明
   --------------------------------------------------------------
   < 5 MB             "micro"      ~7M       数据很少，用最小模型防过拟合
   5 ~ 30 MB          "tiny"       ~16M      小数据的稳妥选择
@@ -18,6 +18,9 @@ PRESET = "tiny"   # micro / tiny / tiny-deep / small / medium
 # ====================================
 
 DEFAULT_VOCAB_SIZE = 16000
+SCRATCH = "scratch"
+PRETRAINED = "pretrained"
+BASE_MODEL = "Qwen/Qwen3.5-0.8B-Base"
 
 # 每档预设：(层数, Q头数, KV头数, 维度, dropout)。数据越少 → 模型越小、dropout越大
 # n_kv_head < n_head 即启用 GQA（多个 Q 头共享 KV），省显存；n_head 须能被 n_kv_head 整除
@@ -68,7 +71,7 @@ class ModelConfig:
 @dataclass
 class TrainConfig:
     # ---- 数据 ----
-    data_dir: str = "data"        # 放小说 txt 的目录
+    data_dir: str = "data"        # 放小说 TXT 和 EPUB 的目录
     out_dir: str = "out"          # 保存模型和分词器的目录
     # ---- 优化器 ----
     batch_size: int = 16          # 单次前向的序列条数（显存不够就调小）
@@ -103,6 +106,7 @@ train_config = TrainConfig()
 # ============ 多项目支持 ============
 import os
 import json
+import tempfile
 
 PROJECTS_DIR = "projects"   # 所有项目的根目录
 
@@ -121,9 +125,42 @@ def project_paths(name):
         "val_bin": os.path.join(out, "val.bin"),
         "meta_pkl": os.path.join(out, "meta.pkl"),
         "ckpt": os.path.join(out, "ckpt.pt"),
+        "pretrain_data": os.path.join(out, "pretrain_data.npz"),
+        "adapter": os.path.join(out, "adapter.pt"),
         "log": os.path.join(out, "train_log.jsonl"),
         "pid": os.path.join(out, "train.pid"),
     }
+
+
+def read_project_meta(name):
+    if name:
+        try:
+            with open(project_paths(name)["meta_json"], encoding="utf-8") as f:
+                return json.load(f)
+        except (ValueError, OSError):
+            pass
+    return None
+
+
+def save_project_meta(name, meta):
+    path = project_paths(name)["meta_json"]
+    file = tempfile.NamedTemporaryFile(dir=os.path.dirname(path), mode="w", encoding="utf-8",
+                                       suffix=".tmp", delete=False)
+    try:
+        with file:
+            json.dump(meta, file, ensure_ascii=False, indent=2)
+        os.replace(file.name, path)
+    finally:
+        if os.path.exists(file.name):
+            os.remove(file.name)
+
+
+def mark_prepared(name, vocab_size, target_vocab_size):
+    meta = read_project_meta(name)
+    if meta is not None:
+        meta.update(prepared=True, needs_reprocess=False, vocab_size=vocab_size,
+                    target_vocab_size=target_vocab_size)
+        save_project_meta(name, meta)
 
 
 def apply_preset(preset_name):
@@ -147,13 +184,7 @@ def use_project(name):
     train_config.data_dir = paths["data_dir"]
     train_config.out_dir = paths["out_dir"]
     # 读 project.json 里的预设；读不到就沿用全局 PRESET 默认值
-    if os.path.exists(paths["meta_json"]):
-        try:
-            with open(paths["meta_json"], "r", encoding="utf-8") as f:
-                meta = json.load(f)
-            preset = normalize_preset(meta.get("preset"))
-            if preset in PRESETS:
-                apply_preset(preset)
-        except (json.JSONDecodeError, OSError):
-            pass
+    preset = normalize_preset((read_project_meta(name) or {}).get("preset"))
+    if preset in PRESETS:
+        apply_preset(preset)
     return paths

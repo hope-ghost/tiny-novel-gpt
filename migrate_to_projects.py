@@ -13,6 +13,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 from config import project_paths, PRESET
+from novel_text import novel_files
 
 
 def detect_preset():
@@ -56,13 +57,10 @@ def main():
 
     # 拷贝数据文件
     data_files = []
-    if os.path.isdir("data"):
-        for fn in os.listdir("data"):
-            if fn.endswith(".txt"):
-                src = os.path.join("data", fn)
-                shutil.copy2(src, os.path.join(paths["data_dir"], fn))
-                data_files.append({"name": fn, "size": os.path.getsize(src)})
-                print(f"  拷贝数据 {fn}")
+    for src in novel_files("data"):
+        shutil.copy2(src, os.path.join(paths["data_dir"], src.name))
+        data_files.append({"name": src.name, "size": src.stat().st_size})
+        print(f"  拷贝数据 {src.name}")
 
     # 拷贝 out/ 产物（tokenizer/bin/meta/ckpt 等），跳过日志/临时文件
     prepared = False

@@ -1,0 +1,3 @@
+# 继续预训练模式的可选依赖，PyTorch 仍按 README 单独安装。
+transformers>=5.27,<6
+peft>=0.22,<1

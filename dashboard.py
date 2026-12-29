@@ -6,29 +6,33 @@ import os
 import re
 import sys
 import json
-import glob
 import math
 import pickle
 import subprocess
 import threading
 from functools import lru_cache
+from pathlib import Path
 from flask import Flask, jsonify, request, send_from_directory
 from werkzeug.utils import secure_filename
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from config import (DEFAULT_VOCAB_SIZE, PRESETS, PROJECTS_DIR, ModelConfig, has_hybrid_layout,
-                    normalize_preset, preset_vocab_size, project_paths)
+from config import (BASE_MODEL, DEFAULT_VOCAB_SIZE, PRESETS, PRETRAINED, PROJECTS_DIR, SCRATCH,
+                    ModelConfig, has_hybrid_layout, normalize_preset, preset_vocab_size,
+                    project_paths, read_project_meta as load_meta, save_project_meta as save_meta)
+from novel_text import EpubError, NOVEL_EXTENSIONS, corpus_size, novel_files, read_epub
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-app = Flask(__name__, static_folder=None)
+app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024   # 单次上传上限 500MB
 
 _proc_lock = threading.Lock()
+_pretrain_generate_lock = threading.Lock()
 _checkpoint_read_lock = threading.Lock()
 _gen_cache = {}   # {project_name: (model, tokenizer, ckpt_mtime)}
+_preparations = {}  # 保存本次面板启动的处理进程，用退出码区分成功和失败。
 
 # 数据量 → 推荐预设 (上限MB, 预设名)
 _RECO_TABLE = [(5, "micro"), (30, "tiny"), (150, "small"), (1e9, "medium")]
@@ -68,24 +72,6 @@ def _read_pid(pid_path):
     return None
 
 
-def load_meta(name):
-    """读项目 project.json，失败返回 None。"""
-    mj = project_paths(name)["meta_json"]
-    if not os.path.exists(mj):
-        return None
-    try:
-        with open(mj, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return None
-
-
-def save_meta(name, meta):
-    mj = project_paths(name)["meta_json"]
-    with open(mj, "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
-
-
 def recommend_preset(mb):
     for limit, preset in _RECO_TABLE:
         if mb < limit:
@@ -98,6 +84,14 @@ def needs_tokenizer_reprocess(meta):
     return prepared_vocab != preset_vocab_size(meta.get("preset"))
 
 
+def prepared_path(paths, pretrained):
+    return paths["pretrain_data"] if pretrained else paths["train_bin"]
+
+
+def model_path(paths, pretrained):
+    return paths["adapter"] if pretrained else paths["ckpt"]
+
+
 @app.route("/")
 def index():
     return send_from_directory(HERE, "dashboard.html")
@@ -107,23 +101,31 @@ def project_status(name):
     """汇总一个项目的状态：数据量、是否已处理、有无模型、是否在训练。"""
     p = project_paths(name)
     meta = load_meta(name) or {}
-    data_files = []
-    total = 0
-    if os.path.isdir(p["data_dir"]):
-        for f in glob.glob(os.path.join(p["data_dir"], "*.txt")):
-            sz = os.path.getsize(f)
-            data_files.append({"name": os.path.basename(f), "size": sz})
-            total += sz
+    pretrained = meta.get("mode") == PRETRAINED
+    files = novel_files(p["data_dir"])
+    data_files = [{"name": path.name, "size": path.stat().st_size} for path in files]
+    total = sum(corpus_size(path) for path in files)
+    preparation = _preparations.get(name)
+    try:
+        last_training = os.path.getmtime(p["log"])
+    except OSError:
+        last_training = 0
     return {
         "name": name,
-        "preset": normalize_preset(meta.get("preset", "tiny")),
+        "mode": PRETRAINED if pretrained else SCRATCH,
+        "base_model": BASE_MODEL if pretrained else None,
+        "preset": None if pretrained else normalize_preset(meta.get("preset", "tiny")),
         "data_files": data_files,
         "data_mb": round(total / 1e6, 1),
-        "prepared": os.path.exists(p["train_bin"]),
+        "recommended_preset": None if pretrained else recommend_preset(total / 1e6),
+        "last_training": last_training,
+        "needs_tokenizer_reprocess": not pretrained and needs_tokenizer_reprocess(meta),
+        "prepared": os.path.exists(prepared_path(p, pretrained)),
         "needs_reprocess": meta.get("needs_reprocess", False),
-        "has_ckpt": os.path.exists(p["ckpt"]),
+        "has_ckpt": os.path.exists(model_path(p, pretrained)),
         "training": _read_pid(p["pid"]) is not None,
         "preparing": _read_pid(p["pid"] + ".prep") is not None,
+        "prepare_failed": preparation is not None and preparation.poll() not in (None, 0),
     }
 
 
@@ -142,49 +144,77 @@ def api_create_project():
     """新建项目：只需项目名。预设先留空，等上传数据后按数据量自动推荐。"""
     data = request.get_json(force=True) or {}
     name = (data.get("name") or "").strip()
+    mode = data.get("mode", SCRATCH)
+    if mode not in (SCRATCH, PRETRAINED):
+        return jsonify({"ok": False, "msg": "无效的训练模式"}), 400
     if not valid_name(name):
         return jsonify({"ok": False, "msg": "项目名只能含字母数字下划线中划线，长度1-40"}), 400
     p = project_paths(name)
-    if os.path.exists(p["root"]):
-        return jsonify({"ok": False, "msg": "项目已存在"}), 400
-    os.makedirs(p["data_dir"], exist_ok=True)
-    os.makedirs(p["out_dir"], exist_ok=True)
-    # preset_auto=True 表示预设仍由数据量自动决定，直到用户手动改过
-    save_meta(name, {"name": name, "preset": "tiny", "preset_auto": True,
-                     "created": "new", "data_files": [], "prepared": False,
-                     "needs_reprocess": False, "vocab_size": 16000})
+    meta = {"name": name, "mode": mode, "created": "new", "data_files": [],
+            "prepared": False, "needs_reprocess": False}
+    if mode == PRETRAINED:
+        meta["base_model"] = BASE_MODEL
+    else:
+        meta.update(preset="tiny", preset_auto=True, vocab_size=DEFAULT_VOCAB_SIZE)
+    with _proc_lock:
+        if os.path.exists(p["root"]):
+            return jsonify({"ok": False, "msg": "项目已存在"}), 400
+        os.makedirs(p["data_dir"], exist_ok=True)
+        os.makedirs(p["out_dir"], exist_ok=True)
+        save_meta(name, meta)
     return jsonify({"ok": True, "name": name})
 
 
 @app.route("/api/projects/<name>/upload", methods=["POST"])
 def api_upload(name):
-    """上传 txt 到项目 data/。多文件、追加。已处理过的项目标记需重处理。"""
+    """上传 TXT 和 EPUB 到项目 data/，已处理过的项目标记需重处理。"""
     if not valid_name(name) or not os.path.isdir(project_paths(name)["root"]):
         return jsonify({"ok": False, "msg": "项目不存在"}), 404
     p = project_paths(name)
     files = request.files.getlist("files")
     if not files:
         return jsonify({"ok": False, "msg": "没有收到文件"}), 400
-    saved = []
+    uploads = []
     for fs in files:
-        fn = secure_filename(fs.filename or "")
-        if not fn.lower().endswith(".txt"):
-            continue  # 只收 txt
-        fs.save(os.path.join(p["data_dir"], fn))
-        saved.append(fn)
-    if not saved:
-        return jsonify({"ok": False, "msg": "只接受 .txt 文件"}), 400
-    meta = load_meta(name) or {}
-    # 若此前已处理过，追加数据后需重新处理
-    if os.path.exists(p["train_bin"]):
-        meta["needs_reprocess"] = True
-    # 用户没手动改过预设时，按当前数据总量自动推荐并选中
-    if meta.get("preset_auto", True):
-        total = sum(os.path.getsize(f)
-                    for f in glob.glob(os.path.join(p["data_dir"], "*.txt")))
-        meta["preset"] = recommend_preset(total / 1e6)
-    save_meta(name, meta)
-    return jsonify({"ok": True, "saved": saved,
+        filename = (fs.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        stem, ext = os.path.splitext(filename)
+        if ext.lower() not in NOVEL_EXTENSIONS:
+            continue
+        if filename.isascii():
+            fn = secure_filename(filename)
+            if os.path.splitext(fn)[1].lower() != ext.lower():
+                continue
+        else:
+            # 保留中文书名，并替换 Windows 文件名不允许的字符。
+            stem = re.sub(r'[<>:"|?*\x00-\x1f]', "_", stem).strip(" .")
+            if re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]",
+                            stem.split(".", 1)[0].rstrip(), re.IGNORECASE):
+                stem = "_" + stem
+            fn = (stem or "novel") + ext
+        if ext.lower() == ".epub":
+            try:
+                read_epub(fs.stream)
+            except EpubError as exc:
+                return jsonify({"ok": False, "msg": f"{fn}：{exc}"}), 400
+            fs.stream.seek(0)
+        uploads.append((fs, fn))
+    if not uploads:
+        return jsonify({"ok": False, "msg": "只接受 .txt 和 .epub 文件"}), 400
+    with _proc_lock:
+        meta = load_meta(name) or {}
+        pretrained = meta.get("mode") == PRETRAINED
+        if pretrained and (_read_pid(p["pid"]) or _read_pid(p["pid"] + ".prep")):
+            return jsonify({"ok": False, "msg": "请等待当前处理或训练结束"}), 409
+        if os.path.exists(prepared_path(p, pretrained)):
+            meta["needs_reprocess"] = True
+            save_meta(name, meta)
+        for fs, fn in uploads:
+            fs.save(os.path.join(p["data_dir"], fn))
+        if not pretrained and meta.get("preset_auto", True):
+            total = sum(corpus_size(path) for path in novel_files(p["data_dir"]))
+            meta["preset"] = recommend_preset(total / 1e6)
+        save_meta(name, meta)
+    return jsonify({"ok": True, "saved": [fn for _, fn in uploads],
                     "preset": normalize_preset(meta.get("preset")),
                     "needs_reprocess": meta.get("needs_reprocess", False)})
 
@@ -195,11 +225,10 @@ def api_recommend(name):
     if not valid_name(name):
         return jsonify({"ok": False, "msg": "非法项目名"}), 400
     p = project_paths(name)
-    total = 0
-    if os.path.isdir(p["data_dir"]):
-        for f in glob.glob(os.path.join(p["data_dir"], "*.txt")):
-            total += os.path.getsize(f)
+    total = sum(corpus_size(path) for path in novel_files(p["data_dir"]))
     mb = total / 1e6
+    if (load_meta(name) or {}).get("mode") == PRETRAINED:
+        return jsonify({"ok": True, "data_mb": round(mb, 1), "base_model": BASE_MODEL})
     return jsonify({"ok": True, "data_mb": round(mb, 1),
                     "preset": recommend_preset(mb)})
 
@@ -215,6 +244,8 @@ def api_set_preset(name):
         meta = load_meta(name)
         if meta is None:
             return jsonify({"ok": False, "msg": "项目不存在"}), 404
+        if meta.get("mode") == PRETRAINED:
+            return jsonify({"ok": False, "msg": "继续预训练项目使用固定底座"}), 409
         current = normalize_preset(meta.get("preset"))
         changes_vocab = preset_vocab_size(preset) != preset_vocab_size(current)
         if changes_vocab:
@@ -239,15 +270,18 @@ def api_prepare(name):
     with _proc_lock:
         if _read_pid(prep_pid) is not None:
             return jsonify({"ok": False, "msg": "正在处理中"}), 400
+        if _read_pid(p["pid"]) is not None:
+            return jsonify({"ok": False, "msg": "请先停止训练"}), 409
         # 数据检查
-        if not glob.glob(os.path.join(p["data_dir"], "*.txt")):
-            return jsonify({"ok": False, "msg": "请先上传 txt 数据"}), 400
-        log = open(os.path.join(p["out_dir"], "prepare.log"), "w", encoding="utf-8")
-        proc = subprocess.Popen(
-            [sys.executable, "-u", os.path.join(HERE, "prepare_data.py"), "--project", name],
-            cwd=HERE, stdout=log, stderr=subprocess.STDOUT)
+        if not novel_files(p["data_dir"]):
+            return jsonify({"ok": False, "msg": "请先上传 TXT 或 EPUB 小说"}), 400
+        with open(os.path.join(p["out_dir"], "prepare.log"), "w", encoding="utf-8") as log:
+            proc = subprocess.Popen(
+                [sys.executable, "-u", os.path.join(HERE, "prepare_data.py"), "--project", name],
+                cwd=HERE, stdout=log, stderr=subprocess.STDOUT)
         with open(prep_pid, "w") as f:
             f.write(str(proc.pid))
+        _preparations[name] = proc
     return jsonify({"ok": True, "pid": proc.pid})
 
 
@@ -276,11 +310,18 @@ def _require_project():
 
 
 @lru_cache(maxsize=32)
-def checkpoint_metadata(path, mtime_ns, size):
+def checkpoint_metadata(path, mtime_ns, size, pretrained=False):
     """每个文件版本只读取一次，张量留在 meta 设备上。"""
     import torch
 
     with _checkpoint_read_lock, torch.serialization.safe_globals([ModelConfig]):
+        if pretrained:
+            from pretrain import read_adapter
+            ckpt = read_adapter(path, map_location="meta")
+            val_loss = float(ckpt["best_val"])
+            return {"base_model": ckpt["base_model"], "layers": ckpt["layers"],
+                    "vocab_size": ckpt["vocab_size"], "iter": ckpt["iter_num"],
+                    "val_loss": val_loss if math.isfinite(val_loss) else None}
         try:
             ckpt = torch.load(path, map_location="meta", mmap=True, weights_only=True)
         except RuntimeError as exc:
@@ -297,7 +338,7 @@ def checkpoint_metadata(path, mtime_ns, size):
             "iter": int(ckpt["iter_num"]), "val_loss": val_loss if math.isfinite(val_loss) else None}
 
 
-def checkpoint_summary(path):
+def checkpoint_summary(path, pretrained=False):
     try:
         stat = os.stat(path)
     except FileNotFoundError:
@@ -305,7 +346,7 @@ def checkpoint_summary(path):
     except OSError:
         return {"path": path, "unavailable": True}
     try:
-        return {"path": path, **checkpoint_metadata(path, stat.st_mtime_ns, stat.st_size)}
+        return {"path": path, **checkpoint_metadata(path, stat.st_mtime_ns, stat.st_size, pretrained)}
     except (OSError, RuntimeError, EOFError, pickle.UnpicklingError, ImportError,
             AttributeError, KeyError, TypeError, ValueError):
         return {"path": path, "unavailable": True}
@@ -317,7 +358,9 @@ def api_metrics():
     name, p = _require_project()
     if name is None:
         return p
-    train_pts, eval_pts, meta, done = [], [], {}, False
+    pretrained = (load_meta(name) or {}).get("mode") == PRETRAINED
+    train_pts, eval_pts, meta = [], [], {}
+    done, early_stop, error, final_step = False, False, None, None
     if os.path.exists(p["log"]):
         with open(p["log"], "r", encoding="utf-8") as f:
             for line in f:
@@ -335,10 +378,16 @@ def api_metrics():
                     eval_pts.append(r)
                 elif t == "meta":
                     meta = r
+                    done, early_stop, error, final_step = False, False, None, None
                 elif t in ("done", "earlystop"):
                     done = True
-    return jsonify({"train": train_pts, "eval": eval_pts, "meta": meta, "done": done,
-                    "checkpoint": checkpoint_summary(p["ckpt"])})
+                    early_stop = early_stop or t == "earlystop"
+                    final_step = r.get("iter")
+                elif t == "error":
+                    error = r.get("msg")
+    return jsonify({"train": train_pts, "eval": eval_pts, "meta": meta, "done": done, "error": error,
+                    "early_stop": early_stop, "final_step": final_step,
+                    "checkpoint": checkpoint_summary(model_path(p, pretrained), pretrained)})
 
 
 @app.route("/api/status")
@@ -349,11 +398,14 @@ def api_status():
         return p
     pid = _read_pid(p["pid"])
     prep = _read_pid(p["pid"] + ".prep")
-    prepared = os.path.exists(p["train_bin"])
-    needs_reprocess = prepared and needs_tokenizer_reprocess(load_meta(name) or {})
+    meta = load_meta(name) or {}
+    pretrained = meta.get("mode") == PRETRAINED
+    prepared = os.path.exists(prepared_path(p, pretrained))
+    needs_reprocess = prepared and (bool(meta.get("needs_reprocess")) if pretrained
+                                    else needs_tokenizer_reprocess(meta))
     return jsonify({"training": pid is not None, "pid": pid,
                     "preparing": prep is not None,
-                    "has_ckpt": os.path.exists(p["ckpt"]),
+                    "has_ckpt": os.path.exists(model_path(p, pretrained)),
                     "prepared": prepared,
                     "needs_tokenizer_reprocess": needs_reprocess})
 
@@ -368,13 +420,27 @@ def api_train_start():
             return jsonify({"ok": False, "msg": "训练已在运行中"}), 400
         if _read_pid(p["pid"] + ".prep") is not None:
             return jsonify({"ok": False, "msg": "请等待数据处理完成"}), 409
-        if not os.path.exists(p["train_bin"]):
+        meta = load_meta(name) or {}
+        pretrained = meta.get("mode") == PRETRAINED
+        if not os.path.exists(prepared_path(p, pretrained)):
             return jsonify({"ok": False, "msg": "请先处理数据"}), 400
-        if needs_tokenizer_reprocess(load_meta(name) or {}):
+        if pretrained and meta.get("needs_reprocess"):
+            return jsonify({"ok": False, "msg": "小说文件已变更，请先重新处理语料"}), 409
+        if not pretrained and needs_tokenizer_reprocess(meta):
             return jsonify({"ok": False, "msg": "预设词表已变更，请重新处理语料"}), 409
-        proc = subprocess.Popen(
-            [sys.executable, os.path.join(HERE, "train.py"), "--project", name],
-            cwd=HERE)
+        args = [sys.executable, os.path.join(HERE, "train.py"), "--project", name]
+        steps = (request.get_json(silent=True) or {}).get("steps")
+        if steps is not None:
+            if not pretrained or type(steps) is not int or steps < 1:
+                return jsonify({"ok": False, "msg": "训练总步数必须是正整数"}), 400
+            args.extend(["--steps", str(steps)])
+        if pretrained:
+            _gen_cache.clear()  # 释放可能留在 GPU 上的从头训练模型。
+        if _pretrain_generate_lock.locked():
+            return jsonify({"ok": False, "msg": "请等待当前续写完成后再开始训练"}), 409
+        proc = subprocess.Popen(args, cwd=HERE)
+        with open(p["pid"], "w") as f:
+            f.write(str(proc.pid))
     return jsonify({"ok": True, "pid": proc.pid})
 
 
@@ -440,16 +506,39 @@ def api_generate():
         name, p = _require_project()
         if name is None:
             return p
-        if not os.path.exists(p["ckpt"]):
-            return jsonify({"ok": False, "msg": "该项目还没有训练好的模型"}), 400
-        checkpoint = checkpoint_summary(p["ckpt"])
-        if checkpoint and checkpoint.get("hybrid") is False:
-            return jsonify({"ok": False, "msg": "该检查点使用旧架构，请先训练混合模型"}), 409
         data = request.get_json(force=True) or {}
         prompt = data.get("prompt", "")
         tokens = int(data.get("tokens", 200))
         temp = float(data.get("temp", 0.8))
         top_k = int(data.get("top_k", 200))
+        if (load_meta(name) or {}).get("mode") == PRETRAINED:
+            from pretrain import generate
+            base_only = data.get("base_only") is True
+            if not base_only and not os.path.exists(p["adapter"]):
+                return jsonify({"ok": False, "msg": "请等待首次评估保存 LoRA 检查点，或用原始底座续写"}), 400
+            if not 1 <= tokens <= 2048 or not math.isfinite(temp) or temp <= 0 or top_k < 0:
+                return jsonify({"ok": False, "msg": "生成参数无效"}), 400
+            with _proc_lock:
+                if not _pretrain_generate_lock.acquire(blocking=False):
+                    return jsonify({"ok": False, "msg": "正在生成续写，请稍候"}), 409
+            try:
+                training = _read_pid(p["pid"]) is not None
+                any_training = training or any(_read_pid(str(pid)) is not None for pid in
+                                               Path(PROJECTS_DIR).glob("*/out/train.pid"))
+                import torch
+                device = "cpu" if any_training or not torch.cuda.is_available() else "cuda"
+                if device == "cuda":
+                    _gen_cache.clear()
+                text, step = generate(name, prompt, tokens=tokens, temp=temp, top_k=top_k,
+                                      base_only=base_only, latest=training, device=device)
+            finally:
+                _pretrain_generate_lock.release()
+            return jsonify({"ok": True, "text": text, "step": step, "device": device})
+        if not os.path.exists(p["ckpt"]):
+            return jsonify({"ok": False, "msg": "该项目还没有训练好的模型"}), 400
+        checkpoint = checkpoint_summary(p["ckpt"])
+        if checkpoint and checkpoint.get("hybrid") is False:
+            return jsonify({"ok": False, "msg": "该检查点使用旧架构，请先训练混合模型"}), 409
         import torch
         model, tok = _load_gen_model(name)
         device = next(model.parameters()).device
