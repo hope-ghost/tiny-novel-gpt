@@ -271,7 +271,7 @@ function status() {
   if (metrics?.error) return ['训练失败','bad'];
   if (metrics?.early_stop) return ['已早停','warn'];
   if (metrics?.done) return ['已完成','good'];
-  if (project.has_ckpt) return ['已暂停',''];
+  if (project.has_ckpt) return ['可继续训练',''];
   if (project.prepared) return ['可训练','good'];
   return [project.data_files.length ? '待处理' : '待上传',''];
 }

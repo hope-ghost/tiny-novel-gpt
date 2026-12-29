@@ -2,3 +2,4 @@
 tokenizers>=0.15.0,<1  # 1.x 移除了 BPE 训练用的 trainers 接口
 numpy>=1.24.0        # token 二进制读写与 memmap
 tqdm>=4.66.0         # 进度条
+psutil>=6.0          # 面板识别正在运行的训练和数据处理进程

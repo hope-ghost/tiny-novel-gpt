@@ -12,6 +12,8 @@ import subprocess
 import threading
 from functools import lru_cache
 from pathlib import Path
+
+import psutil
 from flask import Flask, jsonify, request, send_from_directory
 from werkzeug.utils import secure_filename
 
@@ -43,33 +45,51 @@ def valid_name(name):
     return bool(name and NAME_RE.match(name))
 
 
-def _pid_alive(pid):
-    """检查 PID 是否为存活的 python 进程（Windows tasklist）。"""
-    try:
-        out = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=5).stdout
-        return str(pid) in out and "python" in out.lower()
-    except Exception:
-        return False
+def _python_script(args):
+    """取 Python 直接运行的脚本及其参数。"""
+    for arg in args:
+        if arg in ("-W", "-X"):
+            next(args, None)
+        elif arg == "--":
+            return next(args, "")
+        elif arg.startswith(("-c", "-m")):
+            break
+        elif not arg.startswith("-"):
+            return arg
+    return ""
 
 
-def _read_pid(pid_path):
-    """读 PID 文件；进程已死则清理陈旧文件，返回存活 PID 或 None。"""
-    if not os.path.exists(pid_path):
-        return None
-    try:
-        with open(pid_path) as f:
-            pid = int(f.read().strip())
-    except (ValueError, OSError):
-        return None
-    if _pid_alive(pid):
-        return pid
-    try:
-        os.remove(pid_path)
-    except OSError:
-        pass
-    return None
+def _project_workers():
+    """按脚本、工作目录和项目名识别进程，允许恢复 PID 文件丢失的任务。"""
+    workdir = Path(PROJECTS_DIR).resolve().parent
+    scripts = {"train.py": "training", "prepare_data.py": "preparing"}
+    workers = {}
+    for proc in psutil.process_iter():
+        try:
+            if not proc.name().lower().startswith("python"):
+                continue
+            args = iter(proc.cmdline()[1:])
+            script = _python_script(args)
+            filename = Path(script).name.lower()
+            if filename not in scripts:
+                continue
+            cwd = Path(proc.cwd()).resolve()
+            if cwd != workdir or not proc.is_running():
+                continue
+            if (cwd / script).resolve() != Path(HERE, filename).resolve():
+                continue
+            project = None
+            for arg in args:
+                if arg == "--project":
+                    project = next(args, None)
+                elif arg.startswith("--project="):
+                    project = arg.partition("=")[2]
+            if valid_name(project):
+                workers[scripts[filename], project] = proc
+        except (psutil.Error, OSError):
+            # 进程可能在枚举期间退出，或属于其他用户。
+            continue
+    return workers
 
 
 def recommend_preset(mb):
@@ -97,7 +117,7 @@ def index():
     return send_from_directory(HERE, "dashboard.html")
 
 
-def project_status(name):
+def project_status(name, workers):
     """汇总一个项目的状态：数据量、是否已处理、有无模型、是否在训练。"""
     p = project_paths(name)
     meta = load_meta(name) or {}
@@ -123,8 +143,8 @@ def project_status(name):
         "prepared": os.path.exists(prepared_path(p, pretrained)),
         "needs_reprocess": meta.get("needs_reprocess", False),
         "has_ckpt": os.path.exists(model_path(p, pretrained)),
-        "training": _read_pid(p["pid"]) is not None,
-        "preparing": _read_pid(p["pid"] + ".prep") is not None,
+        "training": ("training", name) in workers,
+        "preparing": ("preparing", name) in workers,
         "prepare_failed": preparation is not None and preparation.poll() not in (None, 0),
     }
 
@@ -136,7 +156,8 @@ def api_projects():
     if os.path.isdir(PROJECTS_DIR):
         names = [d for d in os.listdir(PROJECTS_DIR)
                  if os.path.isdir(os.path.join(PROJECTS_DIR, d))]
-    return jsonify({"projects": [project_status(n) for n in sorted(names)]})
+    workers = _project_workers()
+    return jsonify({"projects": [project_status(n, workers) for n in sorted(names)]})
 
 
 @app.route("/api/projects", methods=["POST"])
@@ -203,8 +224,10 @@ def api_upload(name):
     with _proc_lock:
         meta = load_meta(name) or {}
         pretrained = meta.get("mode") == PRETRAINED
-        if pretrained and (_read_pid(p["pid"]) or _read_pid(p["pid"] + ".prep")):
-            return jsonify({"ok": False, "msg": "请等待当前处理或训练结束"}), 409
+        if pretrained:
+            workers = _project_workers()
+            if ("training", name) in workers or ("preparing", name) in workers:
+                return jsonify({"ok": False, "msg": "请等待当前处理或训练结束"}), 409
         if os.path.exists(prepared_path(p, pretrained)):
             meta["needs_reprocess"] = True
             save_meta(name, meta)
@@ -250,7 +273,8 @@ def api_set_preset(name):
         changes_vocab = preset_vocab_size(preset) != preset_vocab_size(current)
         if changes_vocab:
             p = project_paths(name)
-            if _read_pid(p["pid"]) is not None or _read_pid(p["pid"] + ".prep") is not None:
+            workers = _project_workers()
+            if ("training", name) in workers or ("preparing", name) in workers:
                 return jsonify({"ok": False, "msg": "请等待当前处理或训练结束"}), 409
             if os.path.exists(p["ckpt"]):
                 return jsonify({"ok": False, "msg": "原项目已有模型，请新建项目试用不同词表或架构"}), 409
@@ -268,9 +292,10 @@ def api_prepare(name):
     p = project_paths(name)
     prep_pid = p["pid"] + ".prep"
     with _proc_lock:
-        if _read_pid(prep_pid) is not None:
+        workers = _project_workers()
+        if ("preparing", name) in workers:
             return jsonify({"ok": False, "msg": "正在处理中"}), 400
-        if _read_pid(p["pid"]) is not None:
+        if ("training", name) in workers:
             return jsonify({"ok": False, "msg": "请先停止训练"}), 409
         # 数据检查
         if not novel_files(p["data_dir"]):
@@ -396,15 +421,15 @@ def api_status():
     name, p = _require_project()
     if name is None:
         return p
-    pid = _read_pid(p["pid"])
-    prep = _read_pid(p["pid"] + ".prep")
+    workers = _project_workers()
+    proc = workers.get(("training", name))
     meta = load_meta(name) or {}
     pretrained = meta.get("mode") == PRETRAINED
     prepared = os.path.exists(prepared_path(p, pretrained))
     needs_reprocess = prepared and (bool(meta.get("needs_reprocess")) if pretrained
                                     else needs_tokenizer_reprocess(meta))
-    return jsonify({"training": pid is not None, "pid": pid,
-                    "preparing": prep is not None,
+    return jsonify({"training": proc is not None, "pid": proc.pid if proc else None,
+                    "preparing": ("preparing", name) in workers,
                     "has_ckpt": os.path.exists(model_path(p, pretrained)),
                     "prepared": prepared,
                     "needs_tokenizer_reprocess": needs_reprocess})
@@ -416,9 +441,10 @@ def api_train_start():
     if name is None:
         return p
     with _proc_lock:
-        if _read_pid(p["pid"]) is not None:
+        workers = _project_workers()
+        if ("training", name) in workers:
             return jsonify({"ok": False, "msg": "训练已在运行中"}), 400
-        if _read_pid(p["pid"] + ".prep") is not None:
+        if ("preparing", name) in workers:
             return jsonify({"ok": False, "msg": "请等待数据处理完成"}), 409
         meta = load_meta(name) or {}
         pretrained = meta.get("mode") == PRETRAINED
@@ -450,12 +476,12 @@ def api_train_stop():
     if name is None:
         return p
     with _proc_lock:
-        pid = _read_pid(p["pid"])
-        if pid is None:
+        proc = _project_workers().get(("training", name))
+        if proc is None or not proc.is_running():
             return jsonify({"ok": False, "msg": "训练未在运行"}), 400
         try:
-            subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"],
-                           capture_output=True, timeout=10)
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/F", "/T"],
+                           capture_output=True, timeout=10, check=True)
         except Exception as e:
             return jsonify({"ok": False, "msg": f"停止失败: {e}"}), 500
         if os.path.exists(p["pid"]):
@@ -477,7 +503,7 @@ def _load_gen_model(name):
     if cached and cached[2] == mtime:
         return cached[0], cached[1]
 
-    training = _read_pid(p["pid"]) is not None
+    training = ("training", name) in _project_workers()
     device = "cpu" if training else ("cuda" if torch.cuda.is_available() else "cpu")
 
     last_err = None
@@ -522,9 +548,9 @@ def api_generate():
                 if not _pretrain_generate_lock.acquire(blocking=False):
                     return jsonify({"ok": False, "msg": "正在生成续写，请稍候"}), 409
             try:
-                training = _read_pid(p["pid"]) is not None
-                any_training = training or any(_read_pid(str(pid)) is not None for pid in
-                                               Path(PROJECTS_DIR).glob("*/out/train.pid"))
+                workers = _project_workers()
+                training = ("training", name) in workers
+                any_training = any(kind == "training" for kind, _ in workers)
                 import torch
                 device = "cpu" if any_training or not torch.cuda.is_available() else "cuda"
                 if device == "cuda":
